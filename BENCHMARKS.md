@@ -1,10 +1,10 @@
 # RSProt benchmarks
 
-**Revision 243 desktop · 2,000 players · 10,000 NPCs**
+**Revision 243 desktop · Synthetic benchmarks with 2,000 players and 10,000 NPCs**
 
-Each measurement covers one complete game tick of player and NPC updates across all viewers. It includes actor changes, world entities, visibility, encoding, retrieving packets and releasing buffers. Gameplay logic, sockets, encryption and hashing are outside the timer.
+Each synthetic measurement covers one complete game tick of player and NPC updates across all viewers. It includes actor changes, world entities, visibility, encoding, retrieving packets and releasing buffers. Gameplay logic, sockets, encryption and hashing are outside the timer.
 
-[Workloads](#workloads) · [How updating works](#how-updating-works) · [Maven setup](#using-the-fork) · [Byte parity](#packaged-jar-parity) · [Reproduce](#reproduce-the-results)
+[Live OpenRune comparison](#live-openrune-comparison) · [Workloads](#workloads) · [How updating works](#how-updating-works) · [Maven setup](#using-the-fork) · [Byte parity](#packaged-jar-parity) · [Reproduce](#reproduce-the-results)
 
 ## Update time
 
@@ -56,23 +56,48 @@ Churn   SIMD    4   6.68×  ███████
 
 [Timing summary](update-benchmark/timings.csv) · [Raw samples](update-benchmark/samples.csv) · [Packet digests and backend counters](update-benchmark/parity.csv)
 
-## Live OpenRune GPU profile
+## Live OpenRune comparison
 
-A separate local revision 243 run used 2,000 scripted TCP clients and one interactive player on an RTX 3080. The scripted clients authenticated, walked, chatted and read framed packets. They skipped payload decoding. The test server used a higher loopback connection limit and dedicated test login workers. OpenRune also maintains headless protocol views. Separate snapshots after the sample found 2,011 total viewer slots and about 26,000 allocated NPCs across the world.
+With **2,000 scripted TCP clients and one interactive player** online, the median RSProt update took **19.08 ms** on `master` with 23 workers, **11.29 ms** with parallel AVX2 and **9.85 ms** on Vulkan. The GPU had the lowest median. Parallel AVX2 had the lowest p95 at 12.69 ms.
 
-After ten settling ticks, **100 of 100 cycles used joint GPU updates**, including all 44 cycles with NPC population changes. The server recorded 38 allocations and 37 releases. Occupancy peaked at 15,212 zones. Player logins during the ramp still caused fallback and are outside this window.
+Revision 243 · Ryzen 9 5900X · GeForce RTX 3080 · [master `accd0e79`](https://github.com/JayArrowz/rsprot/commit/accd0e79f8cc1970fc0e886233563d0e665c87a5) · [fork `5c72041a`](https://github.com/JayArrowz/rsprot/commit/5c72041a0d33b3b6081162effbb93ef26738204b) · [All 700 live samples](update-benchmark/openrune-live.csv)
 
-| Live measurement | Median ms | p95 ms |
+Each row covers 100 consecutive cycles. Times are in milliseconds. The game cycle includes the RSProt call. CPU speedups compare median RSProt time with `master` at the same worker count. The GPU used one calling thread and ran **1.94× faster** than 23-worker `master` by this measure.
+
+| Encoder | CPU workers | RSProt median | RSProt p95 | Game median | Game p95 | CPU speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Master | 1 | 216.23 | 232.65 | 289.09 | 311.39 | 1.00× |
+| Fork Kotlin | 1 | 115.44 | 122.38 | 186.43 | 199.22 | 1.87× |
+| Fork AVX2 | 1 | 19.37 | 21.28 | 92.92 | 103.32 | 11.16× |
+| Master | 23 | 19.08 | 21.02 | 94.17 | 105.37 | 1.00× |
+| Fork Kotlin | 23 | 16.04 | 19.71 | 89.39 | 107.62 | 1.19× |
+| Fork AVX2 | 23 | 11.29 | **12.69** | 83.36 | 93.36 | 1.69× |
+| Fork Vulkan | — | **9.85** | 12.91 | **80.95** | **91.95** | — |
+
+### Live OpenRune GPU profile
+
+The GPU and both AVX2 modes stayed resident for all 300 sampled cycles. In GPU cycles 901–1,000, 40 cycles included NPC population changes, with 46 allocations and 34 releases. Occupancy peaked at 15,288 of 32,768 zone slots. Player logins during the initial ramp still caused fallback.
+
+| GPU run breakdown | Median ms | p95 ms |
 |---|---:|---:|
-| Game cycle including RSProt | 83.340 | 93.449 |
-| RSProt update call | 10.344 | 15.059 |
-| Player work | 4.336 | 6.515 |
-| NPC work | 4.800 | 7.247 |
-| Shared work | 1.037 | 2.087 |
-| GPU player dispatch alone | 0.715 | 2.664 |
-| GPU NPC dispatch alone | 0.749 | 2.815 |
+| Player work including dispatch | 3.97 | 6.14 |
+| NPC work including dispatch | 4.57 | 6.29 |
+| Shared work | 1.00 | 2.22 |
+| Player dispatch alone | 0.68 | 2.76 |
+| NPC dispatch alone | 0.70 | 2.38 |
 
-The live timer covers `InfoProtocols.update()`. [Profiling](#profiling-the-update) includes host work and waits. The GPU dispatches are subsets of player and NPC work. Each percentile is computed independently. These timings include profiling overhead and exclude packet retrieval and socket writes from the RSProt call.
+Player and NPC work include host staging, publication and finalisation. Shared time includes world updates, transfers, zone maintenance, validation and waiting. [GPU profiling](#profiling-the-update) serialised the two packet dispatches. The dispatch rows are already included in the actor totals. Each percentile is computed independently.
+
+<details>
+<summary>Live workload and measurement method</summary>
+
+The scripted clients authenticated, walked, chatted and read framed packets. They skipped payload decoding. The test server used a higher loopback connection limit and dedicated login workers. OpenRune also maintained ten internal views. Snapshots found 2,011 protocol viewers and about 26,000 allocated NPCs worldwide.
+
+The same clients stayed connected as the server switched encoders. The GPU sample came from steady play before the first switch. Each subsequent mode had 20 warmup cycles. The parallel runs shared a pool with parallelism 23. The workloads varied as players moved and NPCs spawned or despawned. Median moving client counts ranged from 1,577.5 to 1,590.5 per cycle across the seven windows.
+
+The live timer covers `InfoProtocols.update()`, including world, player and NPC updates. Packet retrieval and socket writes fall outside that call. For the master rows, a temporary adapter loaded the original revision 243 update classes, repositories and workers from the stock JAR into the running fork. They shared the live avatars, world state and packet delivery. The game cycle includes adapter work outside the RSProt timer. These rows compare encoders in one running server process.
+
+</details>
 
 ## Workloads
 
